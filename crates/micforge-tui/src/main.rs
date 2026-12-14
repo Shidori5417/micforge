@@ -32,31 +32,123 @@ fn restore_terminal() {
     let _ = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture);
 }
 
-/// Aynı anda tek MicForge: ikinci örnek aynı adla ikinci bir sanal mikrofon açardı.
-/// Kilit süreç bitince (çökme dahil) çekirdek tarafından bırakılır.
-fn single_instance_lock() -> Result<std::fs::File, String> {
-    let path = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(d) => std::path::PathBuf::from(d).join("micforge.lock"),
-        None => {
-            #[cfg(unix)]
-            let name = {
-                use std::os::unix::fs::MetadataExt;
-                match std::fs::metadata("/proc/self") {
-                    Ok(m) => format!("micforge-{}.lock", m.uid()),
-                    Err(_) => "micforge.lock".to_string(),
-                }
-            };
-            #[cfg(not(unix))]
-            let name = "micforge.lock";
-            std::env::temp_dir().join(name)
+/// Geçerli kullanıcının UID'si (Linux `/proc/self` üzerinden).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Kullanıcıya özel (`0o700`) bir dizin hazırlar ve sahiplik/izinlerini doğrular.
+fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(tr!(
+                format!("Kilit dizini oluşturulamadı ({}): {e}", dir.display()),
+                format!("Could not create lock directory ({}): {e}", dir.display())
+            ));
         }
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            tr!(
+                format!("Kilit dizini okunamadı ({}): {e}", dir.display()),
+                format!("Could not inspect lock directory ({}): {e}", dir.display())
+            )
+        })?;
+        let owned = current_uid().is_none_or(|uid| meta.uid() == uid);
+        if meta.file_type().is_symlink() || !meta.is_dir() || !owned || (meta.mode() & 0o077 != 0) {
+            return Err(tr!(
+                format!("Kilit dizini güvenli değil: {}", dir.display()),
+                format!("Lock directory is not safe: {}", dir.display())
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            tr!(
+                format!("Kilit dizini oluşturulamadı ({}): {e}", dir.display()),
+                format!("Could not create lock directory ({}): {e}", dir.display())
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Kilit dosyasının konumunu belirler: önce `XDG_RUNTIME_DIR`, yoksa kullanıcı
+/// önbellek dizini, o da yoksa `0o700` izinli özel alt dizin.
+fn lock_file_path() -> Result<std::path::PathBuf, String> {
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Ok(std::path::PathBuf::from(d).join("micforge.lock"));
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        let dir = cache.join("micforge");
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            tr!(
+                format!("Kilit dizini oluşturulamadı ({}): {e}", dir.display()),
+                format!("Could not create lock directory ({}): {e}", dir.display())
+            )
+        })?;
+        return Ok(dir.join("micforge.lock"));
+    }
+    #[cfg(unix)]
+    let dir_name = match current_uid() {
+        Some(uid) => format!("micforge-{uid}"),
+        None => "micforge".to_string(),
     };
-    let file = std::fs::File::create(&path).map_err(|e| {
+    #[cfg(not(unix))]
+    let dir_name = "micforge";
+    let dir = std::env::temp_dir().join(dir_name);
+    ensure_private_dir(&dir)?;
+    Ok(dir.join("micforge.lock"))
+}
+
+/// Kilit dosyasını kesmeden (`O_TRUNC` olmadan) açar, sembolik bağları reddeder
+/// ve özel kilit alır.
+fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(tr!(
+            format!("Kilit dosyası güvenli değil: {}", path.display()),
+            format!("Lock file is not safe: {}", path.display())
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|e| {
         tr!(
             format!("Kilit dosyası açılamadı ({}): {e}", path.display()),
             format!("Could not open lock file ({}): {e}", path.display())
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|e| {
+            tr!(
+                format!("Kilit dosyası doğrulanamadı ({}): {e}", path.display()),
+                format!("Could not verify lock file ({}): {e}", path.display())
+            )
+        })?;
+        let owned = current_uid().is_none_or(|uid| meta.uid() == uid);
+        if !meta.is_file() || !owned {
+            return Err(tr!(
+                format!("Kilit dosyası güvenli değil: {}", path.display()),
+                format!("Lock file is not safe: {}", path.display())
+            ));
+        }
+    }
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(l(
@@ -69,6 +161,45 @@ fn single_instance_lock() -> Result<std::fs::File, String> {
             format!("Could not acquire lock: {e}")
         )),
     }
+}
+
+/// Aynı anda tek MicForge: ikinci örnek aynı adla ikinci bir sanal mikrofon açardı.
+/// Kilit süreç bitince (çökme dahil) çekirdek tarafından bırakılır.
+fn single_instance_lock() -> Result<std::fs::File, String> {
+    let path = lock_file_path()?;
+    acquire_lock(&path)
+}
+
+/// Sinyal geldikten sonra ana döngünün ve temizlik aşamasının bitmesini bekler.
+/// Temizlik güvenle tamamlanırsa `false`, takılma olursa zorla çıkış için `true` döner.
+fn signal_watchdog(
+    term: &AtomicBool,
+    loop_exited: &AtomicBool,
+    cleanup_done: &AtomicBool,
+    loop_timeout: Duration,
+    cleanup_timeout: Duration,
+) -> bool {
+    term.store(true, Ordering::Release);
+    let step = Duration::from_millis(25);
+    let start = Instant::now();
+    while !loop_exited.load(Ordering::Acquire) {
+        if cleanup_done.load(Ordering::Acquire) {
+            return false;
+        }
+        if start.elapsed() >= loop_timeout {
+            return true;
+        }
+        std::thread::sleep(step);
+    }
+    // Ana döngü bitti: config kaydı ve AudioEngine::shutdown için ek süre tanı.
+    let cleanup_start = Instant::now();
+    while !cleanup_done.load(Ordering::Acquire) {
+        if cleanup_start.elapsed() >= cleanup_timeout {
+            return true;
+        }
+        std::thread::sleep(step);
+    }
+    false
 }
 
 fn handle_cli_args() {
@@ -153,6 +284,8 @@ fn main() {
     // görmeyebilir; bu yüzden bekçi thread süre dolunca süreci sonlandırır.
     // Süreç bitince PipeWire sanal mikrofonu kendiliğinden kaldırır.
     let term = Arc::new(AtomicBool::new(false));
+    let loop_exited = Arc::new(AtomicBool::new(false));
+    let cleanup_done = Arc::new(AtomicBool::new(false));
     match signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
@@ -160,10 +293,18 @@ fn main() {
     ]) {
         Ok(mut signals) => {
             let term = term.clone();
+            let loop_exited = loop_exited.clone();
+            let cleanup_done = cleanup_done.clone();
             std::thread::spawn(move || {
-                if signals.forever().next().is_some() {
-                    term.store(true, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(1500));
+                if signals.forever().next().is_some()
+                    && signal_watchdog(
+                        &term,
+                        &loop_exited,
+                        &cleanup_done,
+                        Duration::from_millis(1500),
+                        Duration::from_secs(5),
+                    )
+                {
                     restore_terminal();
                     std::process::exit(130);
                 }
@@ -186,11 +327,13 @@ fn main() {
         default_hook(info);
     }));
 
-    if let Err(e) = run(engine, params, config, warning, &term) {
+    if let Err(e) = run(engine, params, config, warning, &term, &loop_exited) {
+        cleanup_done.store(true, Ordering::Release);
         restore_terminal();
         eprintln!("micforge: {e}");
         std::process::exit(1);
     }
+    cleanup_done.store(true, Ordering::Release);
 }
 
 fn run(
@@ -199,6 +342,7 @@ fn run(
     config: config::Config,
     warning: Option<String>,
     term: &AtomicBool,
+    loop_exited: &AtomicBool,
 ) -> anyhow::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
@@ -208,7 +352,7 @@ fn run(
     app.init_presets();
 
     let mut next_frame = Instant::now();
-    while !app.quit && !term.load(Ordering::Relaxed) {
+    while !app.quit && !term.load(Ordering::Acquire) {
         let now = Instant::now();
         if now >= next_frame {
             app.tick();
@@ -223,9 +367,77 @@ fn run(
         }
     }
 
+    loop_exited.store(true, Ordering::Release);
     restore_terminal();
     app.save_config();
     // `app` düşünce AudioEngine kapanır ve sanal mikrofon kaldırılır.
     drop(app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_lock_is_exclusive_and_does_not_truncate() {
+        let dir = std::env::temp_dir().join(format!("micforge-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        let path = dir.join("micforge.lock");
+        std::fs::write(&path, "keep").unwrap();
+
+        let lock = acquire_lock(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        assert!(acquire_lock(&path).is_err());
+
+        drop(lock);
+        assert!(acquire_lock(&path).is_ok());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym.lock");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(acquire_lock(&link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signal_watchdog_waits_for_cleanup_and_forces_on_hang() {
+        // Temiz çıkış: ana döngü bitince temizlik süresini bekler ve zorla çıkmaz.
+        let term = Arc::new(AtomicBool::new(false));
+        let loop_exited = Arc::new(AtomicBool::new(false));
+        let cleanup_done = Arc::new(AtomicBool::new(false));
+        let (t2, l2, c2) = (term.clone(), loop_exited.clone(), cleanup_done.clone());
+        let h = std::thread::spawn(move || {
+            while !t2.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            l2.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(60));
+            c2.store(true, Ordering::Release);
+        });
+        assert!(!signal_watchdog(
+            &term,
+            &loop_exited,
+            &cleanup_done,
+            Duration::from_millis(40),
+            Duration::from_millis(300),
+        ));
+        h.join().unwrap();
+
+        // Kilitli döngü: süre dolunca zorla çıkış ister.
+        let term = AtomicBool::new(false);
+        let loop_exited = AtomicBool::new(false);
+        let cleanup_done = AtomicBool::new(false);
+        assert!(signal_watchdog(
+            &term,
+            &loop_exited,
+            &cleanup_done,
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+        ));
+    }
 }
