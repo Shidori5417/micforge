@@ -1556,6 +1556,10 @@ impl App {
     }
 
     fn save_preset(&mut self, name: &str, description: &str) {
+        self.save_preset_to(None, name, description);
+    }
+
+    fn save_preset_to(&mut self, target: Option<&std::path::Path>, name: &str, description: &str) {
         let Some(store) = &self.presets else {
             return;
         };
@@ -1565,7 +1569,11 @@ impl App {
             &self.current_values(),
             Some(self.chain_order_keys()),
         );
-        match store.save(&preset) {
+        let res = match target {
+            Some(path) => store.save_at(path, &preset),
+            None => store.save(&preset),
+        };
+        match res {
             Ok(_) => {
                 self.current_preset = Some(name.to_string());
                 self.config.last_preset = Some(name.to_string());
@@ -1644,7 +1652,7 @@ impl App {
             PromptKind::SaveAs => self.save_preset(&text, ""),
             PromptKind::ConfirmSaveAs(name) => self.save_preset(&name, ""),
             PromptKind::ConfirmSave(path) => match store.load(&path) {
-                Ok(p) => self.save_preset(&p.name, &p.description),
+                Ok(p) => self.save_preset_to(Some(&path), &p.name, &p.description),
                 Err(e) => self.message = Some(e),
             },
             PromptKind::ConfirmDelete(path) => match store.delete(&path) {
