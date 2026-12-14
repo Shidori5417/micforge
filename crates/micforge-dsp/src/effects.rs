@@ -240,15 +240,24 @@ impl Reverb {
     }
 
     /// Parametreleri ayarlar. Değişimler yumuşatılır (zipper gürültüsü yok).
+    /// Sonlu olmayan (`NaN`/sonsuz) değerler yok sayılır.
     pub fn set(&mut self, size_pct: f32, damping_pct: f32, mix_pct: f32, predelay_ms: f32) {
-        self.feedback
-            .set_target(room_feedback(size_pct.clamp(0.0, 100.0)));
-        self.damp
-            .set_target(damp_coef(damping_pct.clamp(0.0, 100.0)));
-        self.mix.set_target(mix_pct.clamp(0.0, 100.0) / 100.0);
-        self.predelay_ms = predelay_ms.clamp(0.0, MAX_PREDELAY_MS);
-        self.pre_samples
-            .set_target(self.predelay_ms * self.sample_rate / 1000.0);
+        if size_pct.is_finite() {
+            self.feedback
+                .set_target(room_feedback(size_pct.clamp(0.0, 100.0)));
+        }
+        if damping_pct.is_finite() {
+            self.damp
+                .set_target(damp_coef(damping_pct.clamp(0.0, 100.0)));
+        }
+        if mix_pct.is_finite() {
+            self.mix.set_target(mix_pct.clamp(0.0, 100.0) / 100.0);
+        }
+        if predelay_ms.is_finite() {
+            self.predelay_ms = predelay_ms.clamp(0.0, MAX_PREDELAY_MS);
+            self.pre_samples
+                .set_target(self.predelay_ms * self.sample_rate / 1000.0);
+        }
     }
 
     /// Kuru yolun gecikmesi yoktur; reverb yalnızca ıslak yolu geciktirir.
@@ -360,16 +369,24 @@ impl Delay {
         d
     }
 
-    /// Parametreleri ayarlar (bkz. tür belgesi). Aralıklar kenetlenir.
+    /// Parametreleri ayarlar (bkz. tür belgesi). Aralıklar kenetlenir, sonlu olmayanlar yok sayılır.
     pub fn set(&mut self, time_ms: f32, feedback_pct: f32, mix_pct: f32, high_cut_hz: f32) {
-        self.time_ms = time_ms.clamp(10.0, MAX_DELAY_MS);
-        self.time_samples
-            .set_target(self.time_ms * self.sample_rate / 1000.0);
-        self.feedback
-            .set_target((feedback_pct / 100.0).clamp(0.0, MAX_FEEDBACK));
-        self.mix.set_target((mix_pct / 100.0).clamp(0.0, 1.0));
-        self.high_cut_hz = high_cut_hz.clamp(1000.0, 20_000.0);
-        self.lp_coef = one_pole_coef(self.high_cut_hz, self.sample_rate);
+        if time_ms.is_finite() {
+            self.time_ms = time_ms.clamp(10.0, MAX_DELAY_MS);
+            self.time_samples
+                .set_target(self.time_ms * self.sample_rate / 1000.0);
+        }
+        if feedback_pct.is_finite() {
+            self.feedback
+                .set_target((feedback_pct / 100.0).clamp(0.0, MAX_FEEDBACK));
+        }
+        if mix_pct.is_finite() {
+            self.mix.set_target((mix_pct / 100.0).clamp(0.0, 1.0));
+        }
+        if high_cut_hz.is_finite() {
+            self.high_cut_hz = high_cut_hz.clamp(1000.0, 20_000.0);
+            self.lp_coef = one_pole_coef(self.high_cut_hz, self.sample_rate);
+        }
     }
 }
 
@@ -453,13 +470,19 @@ impl Chorus {
         c
     }
 
-    /// Parametreleri ayarlar. Aralıklar kenetlenir.
+    /// Parametreleri ayarlar. Aralıklar kenetlenir, sonlu olmayanlar yok sayılır.
     pub fn set(&mut self, rate_hz: f32, depth_ms: f32, mix_pct: f32) {
-        self.rate_hz = rate_hz.clamp(0.1, 5.0);
-        self.phase_inc = self.rate_hz / self.sample_rate;
-        self.depth
-            .set_target(depth_ms.clamp(0.5, CHORUS_MAX_DEPTH_MS));
-        self.mix.set_target((mix_pct / 100.0).clamp(0.0, 1.0));
+        if rate_hz.is_finite() {
+            self.rate_hz = rate_hz.clamp(0.1, 5.0);
+            self.phase_inc = self.rate_hz / self.sample_rate;
+        }
+        if depth_ms.is_finite() {
+            self.depth
+                .set_target(depth_ms.clamp(0.5, CHORUS_MAX_DEPTH_MS));
+        }
+        if mix_pct.is_finite() {
+            self.mix.set_target((mix_pct / 100.0).clamp(0.0, 1.0));
+        }
     }
 }
 
@@ -735,5 +758,20 @@ mod tests {
         let mut c = Chorus::new(FS);
         c.set(1.0, 5.0, 100.0);
         reset_clears_tail(&mut c);
+    }
+
+    #[test]
+    fn non_finite_set_inputs_are_ignored() {
+        let mut r = Reverb::new(FS);
+        r.set(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+        assert!(run(&mut r, &vec![0.5; 256]).iter().all(|v| v.is_finite()));
+
+        let mut d = Delay::new(FS);
+        d.set(f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY);
+        assert!(run(&mut d, &vec![0.5; 256]).iter().all(|v| v.is_finite()));
+
+        let mut c = Chorus::new(FS);
+        c.set(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        assert!(run(&mut c, &vec![0.5; 256]).iter().all(|v| v.is_finite()));
     }
 }

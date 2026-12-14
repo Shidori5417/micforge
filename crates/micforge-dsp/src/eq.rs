@@ -104,10 +104,17 @@ impl Band {
     }
 
     /// Hedef değerleri ayarlar. Tip veya eğim değişirse filtre durumu sıfırlanır.
+    /// Sonlu olmayan veya ≤ 0 frekans/Q değerleri yok sayılır.
     pub fn set(&mut self, kind: FilterType, freq: f32, q: f32, gain_db: f32, slope: usize) {
-        self.log_freq.set_target(freq.ln());
-        self.log_q.set_target(q.ln());
-        self.gain.set_target(gain_db);
+        if freq.is_finite() && freq > 0.0 {
+            self.log_freq.set_target(freq.ln());
+        }
+        if q.is_finite() && q > 0.0 {
+            self.log_q.set_target(q.ln());
+        }
+        if gain_db.is_finite() {
+            self.gain.set_target(gain_db);
+        }
         if kind != self.kind || slope != self.slope {
             self.kind = kind;
             self.slope = slope;
@@ -362,5 +369,24 @@ mod tests {
             eq.process(&mut buf);
             assert!(buf.iter().all(|s| s.is_finite()));
         }
+    }
+
+    #[test]
+    fn non_finite_and_non_positive_band_inputs_are_ignored() {
+        let mut eq = ParametricEq::new(FS);
+        eq.set_band(0, true, FilterType::Peak, 0.0, 0.0, f32::NAN, 0);
+        eq.set_band(0, true, FilterType::Peak, -100.0, -1.0, f32::INFINITY, 0);
+        eq.set_band(
+            0,
+            true,
+            FilterType::Peak,
+            f32::NAN,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            0,
+        );
+        let mut buf = vec![0.5f32; 256];
+        eq.process(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
     }
 }

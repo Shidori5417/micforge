@@ -198,7 +198,9 @@ fn to_toml(preset: &Preset) -> Result<String, String> {
 
 /// Yarım dosya kalmasın diye önce geçici dosyaya yazar, sonra yeniden adlandırır.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("toml.tmp");
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     let fail = |e: std::io::Error| {
         tr!(
             format!("{} yazılamadı: {e}", path.display()),
@@ -379,6 +381,20 @@ impl PresetStore {
         let path = self.path_for(&preset.name);
         write_atomic(&path, &to_toml(&preset)?)?;
         Ok(path)
+    }
+
+    /// Var olan bir preset dosyasının üzerine atomik kaydeder; diskteki dosya adı
+    /// `slug(ad)` ile eşleşmese bile ikinci bir dosya oluşturmaz.
+    pub fn save_at(&self, path: &Path, preset: &Preset) -> Result<PathBuf, String> {
+        let real = self.inside(path)?;
+        let mut preset = preset.clone();
+        preset.name = preset.name.trim().to_string();
+        if preset.name.is_empty() {
+            return Err(empty_name());
+        }
+        preset.sanitize();
+        write_atomic(&real, &to_toml(&preset)?)?;
+        Ok(real)
     }
 
     /// Yalnızca preset dizinindeki bir dosyayı siler.
@@ -985,5 +1001,40 @@ mod tests {
         }
         assert_eq!(expand_tilde(Path::new("/x/~y")), PathBuf::from("/x/~y"));
         assert_eq!(expand_tilde(Path::new("~user/x")), PathBuf::from("~user/x"));
+    }
+
+    #[test]
+    fn save_at_overwrites_renamed_file_in_place() {
+        let t = TempDir::new();
+        let s = t.store();
+        std::fs::create_dir_all(s.dir()).unwrap();
+        let custom = s.dir().join("elle-adlandirilmis.toml");
+        std::fs::write(&custom, "name = \"Ozel Preset\"\n[params]\nbass = 1.0\n").unwrap();
+
+        let mut updated = simple("Ozel Preset");
+        updated.params.insert("bass".into(), 6.0);
+        let saved = s.save_at(&custom, &updated).unwrap();
+        assert_eq!(saved, std::fs::canonicalize(&custom).unwrap());
+        assert_eq!(s.list().0.len(), 1);
+        assert!(!s.dir().join("ozel-preset.toml").exists());
+        assert_eq!(s.load(&custom).unwrap().params["bass"], 6.0);
+
+        // Depo dışındaki yola yazım reddedilir.
+        let outside = t.0.join("disarida.toml");
+        std::fs::write(&outside, "name = \"Dis\"\n").unwrap();
+        assert!(s.save_at(&outside, &updated).is_err());
+    }
+
+    #[test]
+    fn export_non_toml_extension_preserves_target_and_leaves_no_tmp() {
+        let t = TempDir::new();
+        let s = t.store();
+        let path = s.save(&simple("Deneme")).unwrap();
+        let dest = t.0.join("yedek.txt");
+        let out = s.export(&path, &dest, false).unwrap();
+        assert_eq!(out, dest);
+        assert!(dest.is_file());
+        assert!(!t.0.join("yedek.txt.tmp").exists());
+        assert!(!t.0.join("yedek.toml.tmp").exists());
     }
 }

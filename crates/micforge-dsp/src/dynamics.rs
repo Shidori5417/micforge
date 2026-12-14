@@ -94,6 +94,7 @@ impl Gate {
     }
 
     /// `range_db` ≤ 0 (ör. −40): kapalıyken uygulanan azami zayıflatma.
+    /// Sonlu olmayan (`NaN`/sonsuz) değerler yok sayılır.
     pub fn set(
         &mut self,
         threshold_db: f32,
@@ -103,12 +104,24 @@ impl Gate {
         release_ms: f32,
         range_db: f32,
     ) {
-        self.threshold_db = threshold_db;
-        self.hysteresis_db = hysteresis_db.max(0.0);
-        self.attack_ms = attack_ms;
-        self.hold_ms = hold_ms.max(0.0);
-        self.release_ms = release_ms;
-        self.range_db = range_db.clamp(-120.0, 0.0);
+        if threshold_db.is_finite() {
+            self.threshold_db = threshold_db;
+        }
+        if hysteresis_db.is_finite() {
+            self.hysteresis_db = hysteresis_db.max(0.0);
+        }
+        if attack_ms.is_finite() {
+            self.attack_ms = attack_ms.max(0.0);
+        }
+        if hold_ms.is_finite() {
+            self.hold_ms = hold_ms.max(0.0);
+        }
+        if release_ms.is_finite() {
+            self.release_ms = release_ms.max(0.0);
+        }
+        if range_db.is_finite() {
+            self.range_db = range_db.clamp(-120.0, 0.0);
+        }
         self.update_coeffs();
     }
 
@@ -229,6 +242,7 @@ impl Expander {
     }
 
     /// `range_db` ≤ 0: azami zayıflatma. `ratio` = 1 → şeffaf.
+    /// Sonlu olmayan (`NaN`/sonsuz) değerler yok sayılır.
     pub fn set(
         &mut self,
         threshold_db: f32,
@@ -237,11 +251,21 @@ impl Expander {
         release_ms: f32,
         range_db: f32,
     ) {
-        self.threshold_db = threshold_db;
-        self.ratio = ratio.max(1.0);
-        self.attack_ms = attack_ms;
-        self.release_ms = release_ms;
-        self.range_db = range_db.clamp(-120.0, 0.0);
+        if threshold_db.is_finite() {
+            self.threshold_db = threshold_db;
+        }
+        if ratio.is_finite() {
+            self.ratio = ratio.max(1.0);
+        }
+        if attack_ms.is_finite() {
+            self.attack_ms = attack_ms.max(0.0);
+        }
+        if release_ms.is_finite() {
+            self.release_ms = release_ms.max(0.0);
+        }
+        if range_db.is_finite() {
+            self.range_db = range_db.clamp(-120.0, 0.0);
+        }
         self.update_coeffs();
     }
 
@@ -388,14 +412,29 @@ impl Compressor {
         makeup_db: f32,
         sidechain_hpf_hz: f32,
     ) {
-        let hpf_changed = sidechain_hpf_hz != self.sidechain_hpf_hz;
-        self.threshold_db = threshold_db;
-        self.ratio = ratio.max(1.0);
-        self.knee_db = knee_db.max(0.0);
-        self.attack_ms = attack_ms;
-        self.release_ms = release_ms;
-        self.sidechain_hpf_hz = sidechain_hpf_hz;
-        self.makeup.set_target(db_to_lin(makeup_db));
+        let mut hpf_changed = false;
+        if threshold_db.is_finite() {
+            self.threshold_db = threshold_db;
+        }
+        if ratio.is_finite() {
+            self.ratio = ratio.max(1.0);
+        }
+        if knee_db.is_finite() {
+            self.knee_db = knee_db.max(0.0);
+        }
+        if attack_ms.is_finite() {
+            self.attack_ms = attack_ms.max(0.0);
+        }
+        if release_ms.is_finite() {
+            self.release_ms = release_ms.max(0.0);
+        }
+        if sidechain_hpf_hz.is_finite() && sidechain_hpf_hz != self.sidechain_hpf_hz {
+            self.sidechain_hpf_hz = sidechain_hpf_hz;
+            hpf_changed = true;
+        }
+        if makeup_db.is_finite() {
+            self.makeup.set_target(db_to_lin(makeup_db));
+        }
         self.update_coeffs();
         if hpf_changed {
             self.update_hpf();
@@ -537,14 +576,24 @@ impl DeEsser {
         d
     }
 
-    /// `range_db` ≥ 0: azami azaltma (dB).
+    /// `range_db` ≥ 0: azami azaltma (dB). Sonlu olmayan değerler yok sayılır.
     pub fn set(&mut self, freq_hz: f32, bandwidth_oct: f32, threshold_db: f32, range_db: f32) {
-        let band_changed = freq_hz != self.freq_hz || bandwidth_oct != self.bandwidth_oct;
-        self.freq_hz = freq_hz;
-        self.bandwidth_oct = bandwidth_oct;
-        self.threshold_db = threshold_db;
-        self.range_db = range_db.clamp(0.0, 60.0);
-        self.threshold_lin = db_to_lin(threshold_db);
+        let mut band_changed = false;
+        if freq_hz.is_finite() && freq_hz > 0.0 && freq_hz != self.freq_hz {
+            self.freq_hz = freq_hz;
+            band_changed = true;
+        }
+        if bandwidth_oct.is_finite() && bandwidth_oct != self.bandwidth_oct {
+            self.bandwidth_oct = bandwidth_oct;
+            band_changed = true;
+        }
+        if threshold_db.is_finite() {
+            self.threshold_db = threshold_db;
+            self.threshold_lin = db_to_lin(threshold_db);
+        }
+        if range_db.is_finite() {
+            self.range_db = range_db.clamp(0.0, 60.0);
+        }
         if band_changed {
             self.update_band();
         }
@@ -1013,5 +1062,49 @@ mod tests {
         g.reset();
         g.set_sample_rate(44_100.0);
         assert!(run(&mut g, &x).iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn non_finite_set_inputs_are_ignored() {
+        let x = sine(1000.0, -6.0, 0.05);
+
+        let mut g = Gate::new(FS);
+        g.set(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::INFINITY,
+        );
+        assert!(run(&mut g, &x).iter().all(|v| v.is_finite()));
+
+        let mut e = Expander::new(FS);
+        e.set(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        );
+        assert!(run(&mut e, &x).iter().all(|v| v.is_finite()));
+
+        let mut c = Compressor::new(FS);
+        c.set(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+        );
+        assert!(run(&mut c, &x).iter().all(|v| v.is_finite()));
+
+        let mut d = DeEsser::new(FS);
+        d.set(f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY);
+        d.set(0.0, 1.0, -20.0, 6.0);
+        d.set(-100.0, 1.0, -20.0, 6.0);
+        assert!(run(&mut d, &x).iter().all(|v| v.is_finite()));
     }
 }
