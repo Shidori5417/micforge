@@ -62,4 +62,8 @@ pub struct Shared {
     pub capturing: AtomicBool,
     /// Sanal mikrofonun kanal sayısı (1 veya 2).
     pub out_channels: AtomicU32,
+    /// Monitor yeniden bağlandığında artar; RT tarafı bayat tamponu boşaltır.
+    pub monitor_gen: AtomicU32,
+    /// Sanal mikrofon kanal sayısı değiştiğinde artar; RT tarafı eski tamponu boşaltır.
+    pub output_gen: AtomicU32,
 }

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -333,6 +333,7 @@ fn run(
             consumer,
             shared: shared.clone(),
             monitor: None,
+            last_gen: 0,
         })
         .process(|stream, rt| rt.process(stream))
         .register()
@@ -372,6 +373,7 @@ fn run(
                 params: params.clone(),
                 gain: Smoother::new(0.0, SAMPLE_RATE as f32),
             }),
+            last_gen: 0,
         })
         .state_changed(move |_, _, _, new| {
             // Bağlandıktan sonra da düşebilir (ör. çıkış cihazı kayboldu).
@@ -511,6 +513,7 @@ fn run(
                 return;
             }
             let res = if on {
+                shared3.monitor_gen.fetch_add(1, Release);
                 let fmt = audio_format_pod(CHANNELS as u32);
                 monitor.connect(
                     spa::utils::Direction::Output,
@@ -535,6 +538,7 @@ fn run(
             }
             let _ = out2.disconnect();
             shared3.out_channels.store(n, Relaxed);
+            shared3.output_gen.fetch_add(1, Release);
             let fmt = audio_format_pod(n);
             if let Err(e) = out2.connect(
                 spa::utils::Direction::Output,
@@ -723,7 +727,7 @@ impl CaptureRt {
         let offset = d.chunk().offset() as usize;
         let size = d.chunk().size() as usize;
         let Some(bytes) = d.data() else { return };
-        let end = (offset + size).min(bytes.len());
+        let end = offset.saturating_add(size).min(bytes.len());
         let bytes = &bytes[offset.min(end)..end];
         let stride = CHANNELS * 4;
         let total = bytes.len() / stride;
@@ -823,6 +827,24 @@ struct PlaybackRt {
     shared: Arc<Shared>,
     /// Monitor akışıysa ses seviyesi (sanal mikrofon için `None`).
     monitor: Option<MonitorGain>,
+    /// Son işlenen sıfırlama nesli; nesil artınca bayat tampon boşaltılır.
+    last_gen: u32,
+}
+
+/// Nesil değiştiyse halka tamponundaki bayat örnekleri boşaltır ve `true` döner.
+#[inline]
+fn flush_stale_ring(consumer: &mut Consumer<f32>, current_gen: u32, last_gen: &mut u32) -> bool {
+    if current_gen == *last_gen {
+        return false;
+    }
+    *last_gen = current_gen;
+    let avail = consumer.slots();
+    if avail > 0
+        && let Ok(c) = consumer.read_chunk(avail)
+    {
+        c.commit_all();
+    }
+    true
 }
 
 /// Monitor ses seviyesi: kapalıyken 0'a, açıkken ayara yumuşak geçer.
@@ -854,6 +876,17 @@ impl PlaybackRt {
                 requested.min(max_frames)
             };
             let need = frames * CHANNELS;
+
+            let cur_gen = if self.monitor.is_some() {
+                self.shared.monitor_gen.load(Acquire)
+            } else {
+                self.shared.output_gen.load(Acquire)
+            };
+            if flush_stale_ring(&mut self.consumer, cur_gen, &mut self.last_gen)
+                && let Some(m) = &mut self.monitor
+            {
+                m.gain.snap(0.0);
+            }
 
             // Saat kayması veya tüketici yokken biriken veriyi at: gecikme sınırlı kalsın.
             let cap_block = self.shared.block_frames.load(Relaxed) as usize * CHANNELS;
@@ -919,5 +952,34 @@ impl PlaybackRt {
         *chunk.offset_mut() = 0;
         *chunk.stride_mut() = stride as i32;
         *chunk.size_mut() = (written * stride) as u32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_stale_ring_drains_on_generation_bump() {
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(64);
+        for v in [1.0, 2.0, 3.0, 4.0] {
+            prod.push(v).unwrap();
+        }
+        let mut last_gen = 0;
+
+        // Nesil değişmediyse tampona dokunulmaz.
+        assert!(!flush_stale_ring(&mut cons, 0, &mut last_gen));
+        assert_eq!(cons.slots(), 4);
+
+        // Monitor/çıkış yeniden bağlandığında nesil artar ve bayat örnekler atılır.
+        assert!(flush_stale_ring(&mut cons, 1, &mut last_gen));
+        assert_eq!(last_gen, 1);
+        assert_eq!(cons.slots(), 0);
+
+        // Yeni gelen canlı örnekler aynı nesilde korunur.
+        prod.push(9.0).unwrap();
+        assert!(!flush_stale_ring(&mut cons, 1, &mut last_gen));
+        assert_eq!(cons.slots(), 1);
+        assert_eq!(cons.pop().unwrap(), 9.0);
     }
 }
