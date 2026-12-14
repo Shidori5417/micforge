@@ -51,7 +51,9 @@ impl InputStage {
     }
 
     pub fn set(&mut self, gain_db: f32, invert: bool) {
-        self.gain.set_target(db_to_lin(gain_db));
+        if gain_db.is_finite() {
+            self.gain.set_target(db_to_lin(gain_db));
+        }
         self.polarity.set_target(if invert { -1.0 } else { 1.0 });
     }
 }
@@ -92,6 +94,11 @@ pub struct HighPass {
 
 impl HighPass {
     pub fn new(sample_rate: f32, freq: f32) -> Self {
+        let freq = if freq.is_finite() && freq > 0.0 {
+            freq.clamp(1.0, (sample_rate * 0.499).max(1.0))
+        } else {
+            80.0
+        };
         let mut h = Self {
             sample_rate,
             stages: Default::default(),
@@ -103,8 +110,12 @@ impl HighPass {
     }
 
     /// `slope_index`: 0 = 12, 1 = 24, 2 = 48 dB/okt.
+    /// Sonlu olmayan veya ≤ 0 frekans değerleri yok sayılır.
     pub fn set(&mut self, freq: f32, slope_index: usize) {
-        self.log_freq.set_target(freq.ln());
+        if freq.is_finite() && freq > 0.0 {
+            let f = freq.clamp(1.0, (self.sample_rate * 0.499).max(1.0));
+            self.log_freq.set_target(f.ln());
+        }
         let n = [1, 2, 4][slope_index.min(2)];
         if n != self.n_stages {
             // Eğim değişince tüm katların Butterworth Q'ları değişir (1 kat: 0.707,
@@ -217,7 +228,9 @@ impl Tone {
 
     pub fn set(&mut self, bass_db: f32, mid_db: f32, treble_db: f32) {
         for (b, g) in self.bands.iter_mut().zip([bass_db, mid_db, treble_db]) {
-            b.gain_db.set_target(g);
+            if g.is_finite() {
+                b.gain_db.set_target(g);
+            }
         }
     }
 
@@ -305,10 +318,14 @@ impl Output {
 
     /// `pan`: -100 (sol) .. +100 (sağ). Denge yasası: ortada iki kanal da 0 dB.
     pub fn set(&mut self, gain_db: f32, pan: f32) {
-        let p = (pan / 100.0).clamp(-1.0, 1.0);
-        self.gain.set_target(db_to_lin(gain_db));
-        self.left.set_target((1.0 - p).min(1.0));
-        self.right.set_target((1.0 + p).min(1.0));
+        if gain_db.is_finite() {
+            self.gain.set_target(db_to_lin(gain_db));
+        }
+        if pan.is_finite() {
+            let p = (pan / 100.0).clamp(-1.0, 1.0);
+            self.left.set_target((1.0 - p).min(1.0));
+            self.right.set_target((1.0 + p).min(1.0));
+        }
     }
 
     /// Çıkış kazancını mono tampona uygular (limiter'dan önce çağrılır).
@@ -458,5 +475,37 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_jump < 0.01, "zipper: {max_jump}");
+    }
+
+    #[test]
+    fn non_finite_and_non_positive_set_inputs_are_ignored() {
+        let mut inp = InputStage::new(FS);
+        inp.set(f32::NAN, false);
+        let mut buf = sine(440.0, 256);
+        inp.process(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+
+        let mut hp = HighPass::new(FS, -10.0);
+        hp.set(0.0, 1);
+        hp.set(-50.0, 1);
+        hp.set(f32::NAN, 1);
+        hp.set(f32::INFINITY, 1);
+        let mut buf = sine(440.0, 256);
+        hp.process(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+
+        let mut tone = Tone::new(FS);
+        tone.set(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        let mut buf = sine(440.0, 256);
+        tone.process(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+
+        let mut out = Output::new(FS);
+        out.set(f32::NAN, f32::INFINITY);
+        let mut buf = sine(440.0, 256);
+        out.apply_gain(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        let (l, r) = out.tick(0.5);
+        assert!(l.is_finite() && r.is_finite());
     }
 }
