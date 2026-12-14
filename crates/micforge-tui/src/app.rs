@@ -630,13 +630,7 @@ impl App {
             *g = a.take().max(*g - 30.0 * dt).max(0.0);
         }
         let clips = sh.clip_count.load(Relaxed);
-        if clips != self.last_clip_count {
-            self.last_clip_count = clips;
-            self.clip_until = Some(now + CLIP_HOLD);
-        }
-        if self.clip_until.is_some_and(|t| now > t) {
-            self.clip_until = None;
-        }
+        update_clip_indicator(clips, &mut self.last_clip_count, &mut self.clip_until, now);
         if self.save_at.is_some_and(|t| now >= t) {
             self.save_config();
         }
@@ -662,10 +656,22 @@ impl App {
 
     /// Ses motorunu yeniden başlatmayı dener; başarısızsa daha sonra tekrar dener.
     fn restart_engine(&mut self) {
+        let was_muted = self.muted();
         self.engine.shutdown();
         let device = self.config.last_device.clone();
-        match AudioEngine::start(device, self.params.clone(), self.config.out_channels()) {
+        match AudioEngine::start_with_mute(
+            device,
+            self.params.clone(),
+            self.config.out_channels(),
+            was_muted,
+        ) {
             Ok(e) => {
+                sync_restarted_shared(
+                    &self.engine.shared,
+                    &e.shared,
+                    &mut self.last_clip_count,
+                    &mut self.clip_until,
+                );
                 self.engine = e;
                 self.engine_retry_at = None;
                 self.fatal = None;
@@ -1721,6 +1727,37 @@ impl App {
     }
 }
 
+/// Klip sayacındaki artışı algılar ve uyarı süresini günceller.
+fn update_clip_indicator(
+    clips: u64,
+    last_clip_count: &mut u64,
+    clip_until: &mut Option<Instant>,
+    now: Instant,
+) {
+    if clips != *last_clip_count {
+        *last_clip_count = clips;
+        *clip_until = Some(now + CLIP_HOLD);
+    }
+    if clip_until.is_some_and(|t| now > t) {
+        *clip_until = None;
+    }
+}
+
+/// Motor yeniden başladığında kullanıcı sessizliğini (`mute`) yeni `Shared`
+/// örneğine aktarır ve klip sayacı tabanını sıfırlar; böylece yeni motordaki
+/// `clip_count = 0` değeri eski sayaçla çakışıp sahte `CLIP` uyarısı yakmaz.
+fn sync_restarted_shared(
+    old_shared: &micforge_audio::Shared,
+    new_shared: &micforge_audio::Shared,
+    last_clip_count: &mut u64,
+    clip_until: &mut Option<Instant>,
+) {
+    let was_muted = old_shared.mute.load(Relaxed);
+    new_shared.mute.store(was_muted, Relaxed);
+    *last_clip_count = new_shared.clip_count.load(Relaxed);
+    *clip_until = None;
+}
+
 /// Ses thread'inden gelen spektrum örneklerini analizöre (ve istenirse geri
 /// besleme dedektörüne) aktarır.
 fn drain_tap(
@@ -1797,6 +1834,55 @@ mod tests {
         }
         assert_eq!(tab_name_lang(2, false), "Dinamikler");
         assert_eq!(tab_name_lang(2, true), "Dynamics");
+    }
+
+    #[test]
+    fn restart_preserves_mute_and_resets_clip_baseline() {
+        let old = micforge_audio::Shared::default();
+        old.mute.store(true, Relaxed);
+        old.clip_count.store(7, Relaxed);
+
+        let now = Instant::now();
+        let mut last_clip_count = 0;
+        let mut clip_until = None;
+        update_clip_indicator(
+            old.clip_count.load(Relaxed),
+            &mut last_clip_count,
+            &mut clip_until,
+            now,
+        );
+        assert_eq!(last_clip_count, 7);
+        assert!(clip_until.is_some());
+
+        // Motor yeniden başladığında yeni Shared::default() gelir (mute=false, clip_count=0).
+        let fresh = micforge_audio::Shared::default();
+        sync_restarted_shared(&old, &fresh, &mut last_clip_count, &mut clip_until);
+        assert!(
+            fresh.mute.load(Relaxed),
+            "yeniden başlatma sonrası mute korunmalı"
+        );
+        assert_eq!(last_clip_count, 0);
+        assert!(clip_until.is_none());
+
+        // Sonraki tick'te clip_count=0 sahte CLIP uyarısı yakmamalı.
+        update_clip_indicator(
+            fresh.clip_count.load(Relaxed),
+            &mut last_clip_count,
+            &mut clip_until,
+            now + Duration::from_millis(33),
+        );
+        assert!(clip_until.is_none());
+
+        // Yeni gerçek bir klip olduğunda tekrar uyarı yanmalı.
+        fresh.clip_count.store(1, Relaxed);
+        update_clip_indicator(
+            fresh.clip_count.load(Relaxed),
+            &mut last_clip_count,
+            &mut clip_until,
+            now + Duration::from_millis(66),
+        );
+        assert_eq!(last_clip_count, 1);
+        assert!(clip_until.is_some());
     }
 
     #[test]
@@ -1915,9 +2001,13 @@ mod tests {
         click(&mut app, MouseEventKind::ScrollUp, 15, 10);
         assert_ne!(app.params.get(ParamId::InputGain), g);
 
-        // 8: Motor durursa monitor kapanır ve motor yeniden başlatılır.
+        // 8: Motor durursa monitor kapanır ve motor yeniden başlatılır;
+        // mute durumu korunur ve eski klip sayacı sahte CLIP uyarısı yakmaz.
         app.set_param(ParamId::MonitorOn, 1.0);
+        app.engine.shared.mute.store(true, Relaxed);
+        app.engine.shared.clip_count.store(5, Relaxed);
         app.tick();
+        app.clip_until = None;
         app.engine.shutdown();
         app.tick();
         assert!(app.engine_retry_at.is_some());
@@ -1928,6 +2018,8 @@ mod tests {
         assert!(app.engine_retry_at.is_none());
         assert!(app.engine.is_running());
         assert!(app.fatal.is_none());
+        assert!(app.muted());
+        assert!(app.clip_until.is_none());
 
         drop(app);
         let _ = std::fs::remove_dir_all(&tmp);

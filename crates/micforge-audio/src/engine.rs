@@ -127,10 +127,22 @@ impl AudioEngine {
         params: Arc<ParamStore>,
         out_channels: u32,
     ) -> Result<Self, String> {
+        Self::start_with_mute(initial_device, params, out_channels, false)
+    }
+
+    /// `start` ile aynı, ancak başlangıç sessiz (`mute`) durumunu motor açılmadan
+    /// önce ayarlar (yeniden başlatmada kısa ses sızıntısı olmasın diye).
+    pub fn start_with_mute(
+        initial_device: Option<String>,
+        params: Arc<ParamStore>,
+        out_channels: u32,
+        initial_mute: bool,
+    ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = pw::channel::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared::default());
+        shared.mute.store(initial_mute, Relaxed);
         shared
             .out_channels
             .store(out_channels.clamp(1, CHANNELS as u32), Relaxed);
@@ -398,7 +410,10 @@ fn run(
             mono: vec![0.0; MAX_BLOCK],
             stereo: vec![0.0; MAX_BLOCK * CHANNELS],
             chain: Chain::new(SAMPLE_RATE as f32, &params),
-            mute: Smoother::new(1.0, SAMPLE_RATE as f32),
+            mute: Smoother::new(
+                if shared.mute.load(Relaxed) { 0.0 } else { 1.0 },
+                SAMPLE_RATE as f32,
+            ),
             params: params.clone(),
             taps,
             spare: None,
